@@ -1,0 +1,11 @@
+{
+  "vanvocab-rollover-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/vanvocab.cjs --provider gemini --event SessionStart",
+        "timeout": 5
+      }
+    ]
+  }
+}

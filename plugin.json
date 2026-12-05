@@ -1,0 +1,17 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "vanvocab",
+  "displayName": "VanVocab",
+  "version": "1.0.0",
+  "description": "Inline working-vocabulary builder inspired by Mr. Van Meter — weaves a daily cohort of expressive English words and spaced-recall callbacks into chat with dotted-underline multi-definition hover popups.",
+  "logo": "assets/logo.svg",
+  "author": "NEWP",
+  "license": "MIT",
+  "homepage": "https://github.com/NEWP-Visuals/VanVocab#readme",
+  "repository": "https://github.com/NEWP-Visuals/VanVocab",
+  "suggestedPrompts": [
+    "Show today's VanVocab words, pronunciations, definitions, and example sentences",
+    "Reroll today's VanVocab cohort for a fresh set of words",
+    "Preview tomorrow's VanVocab cohort and spaced-recall schedule"
+  ]
+}
