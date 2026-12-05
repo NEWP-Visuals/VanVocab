@@ -14,9 +14,10 @@ const crypto = require('crypto');
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const WORDS_PATH = path.join(PLUGIN_ROOT, 'data', 'words.json');
 const DEFAULT_SETTINGS_PATH = path.join(PLUGIN_ROOT, 'vanvocab-settings.json');
-const DATA_DIR = process.env.PLUGIN_DATA || path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'vanvocab');
+const DATA_DIR = process.env.VANVOCAB_DATA_DIR || path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'vanvocab');
 
 const USER_SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
+const CUSTOM_WORDS_PATH = path.join(DATA_DIR, 'custom-words.json');
 const LEDGER_PATH = path.join(DATA_DIR, 'session-ledger.json');
 const REROLLS_PATH = path.join(DATA_DIR, 'rerolls.json');
 const SYNC_STATE_PATH = path.join(DATA_DIR, 'sync-state.json');
@@ -29,7 +30,7 @@ const CODEX_RULE_PATH = path.join(os.homedir(), '.codex', 'AGENTS.md');
 
 const MARKER_START = '<!-- VANVOCAB:START -->';
 const MARKER_END = '<!-- VANVOCAB:END -->';
-const RULE_TEMPLATE_VERSION = 'vanvocab-v1';
+const RULE_TEMPLATE_VERSION = 'vanvocab-v2';
 const LEDGER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_ECHO_LAGS = [1, 3, 7, 14];
 const HISTORY_RETENTION_DAYS = 120;
@@ -178,6 +179,7 @@ function loadSettings(nowMs = Date.now()) {
 
   return {
     enabled: raw.enabled !== false,
+    sourceMode: raw.sourceMode === 'custom' ? 'custom' : 'blend',
     wordsPerDay,
     includeSpacedEcho: raw.includeSpacedEcho !== false && raw.includeYesterdayEcho !== false,
     echoCount,
@@ -188,6 +190,86 @@ function loadSettings(nowMs = Date.now()) {
     pinnedWords: Array.isArray(raw.pinnedWords) ? raw.pinnedWords.map((w) => String(w).toLowerCase().trim()).filter(Boolean) : [],
     excludedWords: Array.isArray(raw.excludedWords) ? raw.excludedWords.map((w) => String(w).toLowerCase().trim()).filter(Boolean) : [],
   };
+}
+
+function normalizePos(pos) {
+  const p = String(pos || '').toLowerCase().trim();
+  if (p === 'verb' || p === 'v' || p === 'v.') return 'verb';
+  if (p === 'adjective' || p === 'adj' || p === 'adj.') return 'adjective';
+  if (p === 'noun' || p === 'n' || p === 'n.') return 'noun';
+  return 'noun';
+}
+
+function normalizeWordEntry(item, fallback = null) {
+  if (!item || typeof item !== 'object') return null;
+  const word = String(item.word || '').toLowerCase().trim();
+  if (!word) return null;
+
+  const pos = normalizePos(item.pos || fallback?.pos);
+  const pronunciation = String(item.pronunciation ?? item.pron ?? fallback?.pronunciation ?? '').trim();
+  const definition = String(item.definition ?? item.def ?? fallback?.definition ?? 'custom vocabulary word').trim();
+  const rawSwap = String(item.swap ?? fallback?.swap ?? '').trim();
+  const swap = rawSwap || conciseGloss(definition, 32);
+
+  let forms = [];
+  if (Array.isArray(item.forms)) {
+    forms = item.forms.map((f) => String(f).trim()).filter(Boolean);
+  } else if (typeof item.forms === 'string') {
+    forms = item.forms.split(',').map((f) => f.trim()).filter(Boolean);
+  } else if (Array.isArray(fallback?.forms)) {
+    forms = fallback.forms.map((f) => String(f).trim()).filter(Boolean);
+  }
+  if (forms.length === 0) forms = [word];
+
+  const example = String(item.example ?? fallback?.example ?? '').trim();
+
+  return {
+    word,
+    pos,
+    pronunciation,
+    definition,
+    forms,
+    example,
+    swap,
+    custom: true,
+  };
+}
+
+function loadCustomWords() {
+  const raw = readJsonSafe(CUSTOM_WORDS_PATH, []);
+  if (!Array.isArray(raw)) return [];
+  const byWord = new Map();
+  for (const item of raw) {
+    const norm = normalizeWordEntry(item);
+    if (norm) byWord.set(norm.word, norm);
+  }
+  return [...byWord.values()];
+}
+
+function mergeWordPool(builtInWords, customWords, sourceMode) {
+  const base = Array.isArray(builtInWords) ? builtInWords : [];
+  const custom = Array.isArray(customWords) ? customWords : [];
+  if (sourceMode === 'custom' && custom.length > 0) {
+    return custom;
+  }
+  if (custom.length === 0) return base;
+
+  const customMap = new Map(custom.map((w) => [w.word.toLowerCase(), w]));
+  const merged = [];
+  const seen = new Set();
+  for (const w of base) {
+    if (!w || !w.word) continue;
+    const key = w.word.toLowerCase();
+    seen.add(key);
+    merged.push(customMap.get(key) || w);
+  }
+  for (const cw of custom) {
+    if (!seen.has(cw.word)) {
+      seen.add(cw.word);
+      merged.push(cw);
+    }
+  }
+  return merged;
 }
 
 function shuffleBuckets(arr, bucketCount, seedPrefix) {
@@ -211,7 +293,7 @@ function buildBalancedCycle(words, excludedSet, seedPrefix) {
     if (!w || !w.word || excludedSet.has(w.word.toLowerCase())) continue;
     if (w.pos === 'verb') verbs.push(w);
     else if (w.pos === 'adjective') adjectives.push(w);
-    else if (w.pos === 'noun') nouns.push(w);
+    else nouns.push(w);
   }
 
   const sv = shuffleBuckets(verbs, 4, `${seedPrefix}:verb`);
@@ -508,7 +590,7 @@ function formatRuleBlock(studyDate, cohort, echoes, enabled, provider = 'plain')
   lines.push(`- **1-for-1 precision, zero length inflation:** Substitute grammatical forms (\`-s\`, \`-ed\`, \`-ing\`, \`-ly\`) directly where the plain sense already occurs; ${rotateClause}; skip any word whose meaning does not genuinely fit.`);
 
   if (provider === 'gemini') {
-    lines.push('- **Dotted-underline multi-sense hover popup (Antigravity prose ONLY):** Wrap each swapped vocabulary word inline as `<span title="lemma  (PRONUNCIATION)&#10;&#10;1. (pos.) Active contextual definition.&#10;&#10;2. (pos.) Next distinct dictionary definition (include all genuine dictionary senses of the word across parts of speech, numbered 1..N)." style="text-decoration: underline dotted; text-underline-offset: 3px; cursor: help">word</span>`. Keep the `<span>` on a single Markdown line using `&#10;&#10;` for blank-line spacing between header and numbered senses, never put raw `"` or `>` or literal line breaks inside `title`, and never announce, bold, quote, or meta-comment on the word in prose.');
+    lines.push('- **Dotted-underline multi-sense hover popup (Antigravity prose ONLY):** Wrap each swapped vocabulary word inline as `<span title="lemma  (PRONUNCIATION)&#10;&#10;▸ 𝟭. (𝗽𝗼𝘀.) 𝗔𝗰𝘁𝗶𝘃𝗲 𝘀𝗲𝗻𝘀𝗲 𝘂𝘀𝗲𝗱 𝗶𝗻 𝘁𝗵𝗶𝘀 𝘀𝗲𝗻𝘁𝗲𝗻𝗰𝗲.&#10;&#10;2. (pos.) Other distinct dictionary sense (include all genuine senses across parts of speech, numbered 1..N)." style="text-decoration: underline dotted; text-underline-offset: 3px; cursor: help">word</span>`. Prefix `▸ ` and render **only** the numbered definition row (whichever sense `1..N` matches how the word is used in that sentence) in Unicode Mathematical Sans-Serif Bold (`𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵 𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭 𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇`), keeping all other definition rows in normal weight. Keep the `<span>` on one Markdown line using `&#10;&#10;` for blank-line spacing, never put raw `"` or `>` or literal line breaks inside `title`, and never announce, bold, quote, or meta-comment on the word in prose.');
     lines.push('- **User-facing English prose ONLY:** Strictly exclude vocabulary swaps and `<span>` tags from source code, inline code backticks, fenced blocks, Mermaid labels, headings, file links, identifiers, comments, commit messages, worker/subagent briefs, ASD-STE100 manuals/changelogs, and terse ASG collab/wake messages.');
   } else {
     lines.push('- **Invisible:** Never announce, bold, quote, or flag vocabulary words.');
@@ -545,6 +627,7 @@ function computeSyncSignature(studyDate, settings, cohort, echoes) {
     v: RULE_TEMPLATE_VERSION,
     studyDate,
     enabled: settings.enabled,
+    sourceMode: settings.sourceMode,
     syncOtherProviders: settings.syncOtherProviders,
     cohort: cohort.map((w) => [w.word, w.swap || '', w.pronunciation || '', w.definition || '']),
     echoes: echoes.map((w) => [w.word, w.swap || '', w.pronunciation || '', w.echoDaysAgo || 1, w.definition || '']),
@@ -638,9 +721,13 @@ function parseCliArgs(argv) {
     else if (a === '--preview') {
       out.cmd = 'preview';
       if (args[i + 1] && !args[i + 1].startsWith('--')) out.dateArg = args[++i];
-    } else if (a === '--pin' && args[i + 1]) {
-      out.cmd = 'pin';
-      out.wordArg = args[++i];
+    } else if (a === '--pin') {
+      if (!out.cmd && args[i + 1] && !args[i + 1].startsWith('--')) {
+        out.cmd = 'pin';
+        out.wordArg = args[++i];
+      } else {
+        out.pinAlso = true;
+      }
     } else if (a === '--unpin' && args[i + 1]) {
       out.cmd = 'unpin';
       out.wordArg = args[++i];
@@ -659,6 +746,34 @@ function parseCliArgs(argv) {
     } else if (a === '--cross-sync' && args[i + 1]) {
       out.cmd = 'cross-sync';
       out.modeArg = args[++i].toLowerCase();
+    } else if (a === '--add' && args[i + 1]) {
+      out.cmd = 'add';
+      out.wordArg = args[++i];
+    } else if (a === '--pos' && args[i + 1]) {
+      out.posArg = args[++i].toLowerCase().trim();
+    } else if (a === '--pron' && args[i + 1]) {
+      out.pronArg = args[++i];
+    } else if (a === '--swap' && args[i + 1]) {
+      out.swapArg = args[++i];
+    } else if (a === '--def' && args[i + 1]) {
+      out.defArg = args[++i];
+    } else if (a === '--forms' && args[i + 1]) {
+      out.formsArg = args[++i];
+    } else if (a === '--example' && args[i + 1]) {
+      out.exampleArg = args[++i];
+    } else if (a === '--upsert-json' && args[i + 1]) {
+      out.cmd = 'upsert-json';
+      out.jsonArg = args[++i];
+    } else if (a === '--remove' && args[i + 1]) {
+      out.cmd = 'remove';
+      out.wordArg = args[++i];
+    } else if (a === '--list-custom') {
+      out.cmd = 'list-custom';
+    } else if (a === '--clear-custom') {
+      out.cmd = 'clear-custom';
+    } else if (a === '--mode' && args[i + 1]) {
+      out.cmd = 'mode';
+      out.modeArg = args[++i].toLowerCase().trim();
     }
   }
   return out;
@@ -676,18 +791,19 @@ function clearTodayLedgerEntries(studyDate) {
   if (changed) writeJsonAtomic(LEDGER_PATH, ledger);
 }
 
-function printStatusBlock(label, studyDate, cohort, echoes, settings, rerollOffset) {
+function printStatusBlock(label, studyDate, cohort, echoes, settings, rerollOffset, customCount = 0) {
   console.log(`=== VanVocab (${label}: ${studyDate}${rerollOffset ? `, reroll #${rerollOffset}` : ''}) ===`);
   const echoSummary = settings.includeSpacedEcho
     ? `${settings.echoCount} (lags: ${settings.echoLags.join(',')}d, floor: ${settings.studyStartDate})`
     : '0';
-  console.log(`Settings: enabled=${settings.enabled} | wordsPerDay=${settings.wordsPerDay} | echoes=${echoSummary} | rollover=${String(settings.rolloverHourLocal).padStart(2, '0')}:00 local | crossSync=${settings.syncOtherProviders}`);
+  console.log(`Settings: enabled=${settings.enabled} | mode=${settings.sourceMode} | customWords=${customCount} | wordsPerDay=${settings.wordsPerDay} | echoes=${echoSummary} | rollover=${String(settings.rolloverHourLocal).padStart(2, '0')}:00 local | crossSync=${settings.syncOtherProviders}`);
   if (settings.pinnedWords.length) console.log(`Pinned: ${settings.pinnedWords.join(', ')}`);
   if (settings.excludedWords.length) console.log(`Excluded: ${settings.excludedWords.join(', ')}`);
   console.log('');
   cohort.forEach((w, idx) => {
     const meta = [w.pos, w.pronunciation].filter(Boolean).join(', ');
-    console.log(`${idx + 1}. ${w.word} (${meta})${w.pinned ? ' [pinned]' : ''}`);
+    const badges = `${w.pinned ? ' [pinned]' : ''}${w.custom ? ' [custom]' : ''}`;
+    console.log(`${idx + 1}. ${w.word} (${meta})${badges}`);
     if (w.swap) console.log(`   Swap:    ${w.swap}`);
     console.log(`   Meaning: ${w.definition}`);
     if (w.forms && w.forms.length) console.log(`   Forms:   ${w.forms.join(', ')}`);
@@ -702,8 +818,10 @@ function printStatusBlock(label, studyDate, cohort, echoes, settings, rerollOffs
 
 function runCli(cli) {
   const nowMs = Date.now();
-  const words = readJsonSafe(WORDS_PATH, []);
+  const builtInWords = readJsonSafe(WORDS_PATH, []);
+  const customWords = loadCustomWords();
   const settings = loadSettings(nowMs);
+  const words = mergeWordPool(builtInWords, customWords, settings.sourceMode);
   const rerolls = readJsonSafe(REROLLS_PATH, {});
   const today = getStudyDate(nowMs, settings.rolloverHourLocal);
 
@@ -720,14 +838,14 @@ function runCli(cli) {
 
   if (cli.cmd === 'status') {
     const { cohort, echoes, rerollOffset } = resolveCohort(today, settings, rerolls, words);
-    printStatusBlock('Today', today, cohort, echoes, settings, rerollOffset);
+    printStatusBlock('Today', today, cohort, echoes, settings, rerollOffset, customWords.length);
     return;
   }
 
   if (cli.cmd === 'preview') {
     const targetDate = isValidYmd(cli.dateArg) ? cli.dateArg : shiftYmd(today, 1);
     const { cohort, echoes, rerollOffset } = resolveCohort(targetDate, settings, rerolls, words);
-    printStatusBlock('Preview', targetDate, cohort, echoes, settings, rerollOffset);
+    printStatusBlock('Preview', targetDate, cohort, echoes, settings, rerollOffset, customWords.length);
     return;
   }
 
@@ -741,7 +859,157 @@ function runCli(cli) {
     clearTodayLedgerEntries(today);
     syncRuleFiles(today, settings, rerolls, words, { force: true });
     const { cohort, echoes, rerollOffset } = resolveCohort(today, settings, rerolls, words);
-    printStatusBlock('Rerolled', today, cohort, echoes, settings, rerollOffset);
+    printStatusBlock('Rerolled', today, cohort, echoes, settings, rerollOffset, customWords.length);
+    return;
+  }
+
+  if (cli.cmd === 'list-custom') {
+    console.log(`=== VanVocab Custom Words (mode=${settings.sourceMode}, total=${customWords.length}) ===`);
+    if (customWords.length === 0) {
+      console.log('(none)');
+      return;
+    }
+    customWords.forEach((w, idx) => {
+      const meta = [w.pos, w.pronunciation].filter(Boolean).join(', ');
+      console.log(`${idx + 1}. ${w.word} (${meta}) — swap: ${w.swap} — ${w.definition}`);
+    });
+    return;
+  }
+
+  if (cli.cmd === 'clear-custom') {
+    writeJsonAtomic(CUSTOM_WORDS_PATH, []);
+    const overrides = loadUserOverrides();
+    if (overrides.sourceMode === 'custom') {
+      overrides.sourceMode = 'blend';
+      writeJsonAtomic(USER_SETTINGS_PATH, overrides);
+    }
+    clearTodayLedgerEntries(today);
+    const updatedSettings = loadSettings(nowMs);
+    const nextPool = mergeWordPool(builtInWords, [], updatedSettings.sourceMode);
+    syncRuleFiles(today, updatedSettings, rerolls, nextPool, { force: true });
+    console.log(`Cleared all custom words. sourceMode=${updatedSettings.sourceMode}.`);
+    return;
+  }
+
+  if (cli.cmd === 'add') {
+    const word = String(cli.wordArg || '').toLowerCase().trim();
+    if (!word) {
+      console.error('Provide a non-empty word.');
+      process.exit(1);
+    }
+    const existingCustom = customWords.find((w) => w.word === word) || null;
+    const existingBuiltIn = builtInWords.find((w) => w && w.word && w.word.toLowerCase() === word) || null;
+    const fallback = existingCustom || existingBuiltIn || null;
+
+    const entry = normalizeWordEntry({
+      word,
+      pos: cli.posArg,
+      pronunciation: cli.pronArg,
+      swap: cli.swapArg,
+      definition: cli.defArg,
+      forms: cli.formsArg,
+      example: cli.exampleArg,
+    }, fallback);
+
+    const nextCustom = customWords.filter((w) => w.word !== word);
+    nextCustom.push(entry);
+    writeJsonAtomic(CUSTOM_WORDS_PATH, nextCustom);
+
+    if (cli.pinAlso) {
+      const overrides = loadUserOverrides();
+      const currentPins = Array.isArray(overrides.pinnedWords)
+        ? overrides.pinnedWords.map((w) => String(w).toLowerCase().trim()).filter(Boolean)
+        : settings.pinnedWords;
+      overrides.pinnedWords = [...new Set([...currentPins, word])];
+      writeJsonAtomic(USER_SETTINGS_PATH, overrides);
+    }
+
+    clearTodayLedgerEntries(today);
+    const updatedSettings = loadSettings(nowMs);
+    const nextPool = mergeWordPool(builtInWords, nextCustom, updatedSettings.sourceMode);
+    syncRuleFiles(today, updatedSettings, rerolls, nextPool, { force: true });
+    console.log(`Saved custom word "${word}" (${entry.pos}). Total customWords: ${nextCustom.length}${cli.pinAlso ? ' [pinned]' : ''}.`);
+    return;
+  }
+
+  if (cli.cmd === 'upsert-json') {
+    let rawInput = cli.jsonArg || '';
+    if (rawInput.startsWith('@')) {
+      const filePath = rawInput.slice(1);
+      if (!fs.existsSync(filePath)) {
+        console.error(`File not found: ${filePath}`);
+        process.exit(1);
+      }
+      rawInput = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawInput);
+    } catch (err) {
+      console.error(`Invalid JSON for --upsert-json: ${err.message}`);
+      process.exit(1);
+    }
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const byWord = new Map(customWords.map((w) => [w.word, w]));
+    const builtInMap = new Map(builtInWords.filter((w) => w && w.word).map((w) => [w.word.toLowerCase(), w]));
+    let addedOrUpdated = 0;
+    for (const item of items) {
+      const key = String(item?.word || '').toLowerCase().trim();
+      if (!key) continue;
+      const fallback = byWord.get(key) || builtInMap.get(key) || null;
+      const norm = normalizeWordEntry(item, fallback);
+      if (norm) {
+        byWord.set(norm.word, norm);
+        addedOrUpdated++;
+      }
+    }
+    const nextCustom = [...byWord.values()];
+    writeJsonAtomic(CUSTOM_WORDS_PATH, nextCustom);
+    clearTodayLedgerEntries(today);
+    const nextPool = mergeWordPool(builtInWords, nextCustom, settings.sourceMode);
+    syncRuleFiles(today, settings, rerolls, nextPool, { force: true });
+    console.log(`Upserted ${addedOrUpdated} custom word(s). Total customWords: ${nextCustom.length}.`);
+    return;
+  }
+
+  if (cli.cmd === 'remove') {
+    const word = String(cli.wordArg || '').toLowerCase().trim();
+    if (!word) {
+      console.error('Provide a non-empty word.');
+      process.exit(1);
+    }
+    const nextCustom = customWords.filter((w) => w.word !== word);
+    writeJsonAtomic(CUSTOM_WORDS_PATH, nextCustom);
+    const overrides = loadUserOverrides();
+    if (Array.isArray(overrides.pinnedWords) && overrides.pinnedWords.includes(word)) {
+      overrides.pinnedWords = overrides.pinnedWords.filter((w) => w !== word);
+      writeJsonAtomic(USER_SETTINGS_PATH, overrides);
+    }
+    clearTodayLedgerEntries(today);
+    const updatedSettings = loadSettings(nowMs);
+    const nextPool = mergeWordPool(builtInWords, nextCustom, updatedSettings.sourceMode);
+    syncRuleFiles(today, updatedSettings, rerolls, nextPool, { force: true });
+    console.log(`Removed custom word "${word}". Total customWords: ${nextCustom.length}.`);
+    return;
+  }
+
+  if (cli.cmd === 'mode') {
+    if (cli.modeArg !== 'blend' && cli.modeArg !== 'custom') {
+      console.error('Provide --mode blend or --mode custom.');
+      process.exit(1);
+    }
+    const overrides = loadUserOverrides();
+    overrides.sourceMode = cli.modeArg;
+    writeJsonAtomic(USER_SETTINGS_PATH, overrides);
+    clearTodayLedgerEntries(today);
+    const updatedSettings = loadSettings(nowMs);
+    const nextPool = mergeWordPool(builtInWords, customWords, updatedSettings.sourceMode);
+    syncRuleFiles(today, updatedSettings, rerolls, nextPool, { force: true });
+    if (cli.modeArg === 'custom' && customWords.length === 0) {
+      console.log('Updated sourceMode to "custom" (warning: custom-words.json is empty; falling back to built-in bank until words are added).');
+    } else {
+      console.log(`Updated sourceMode to "${cli.modeArg}" (${nextPool.length} active pool words).`);
+    }
     return;
   }
 
@@ -884,7 +1152,9 @@ function runHook(cli) {
   const input = readStdinJson();
   const nowMs = Date.now();
   const settings = loadSettings(nowMs);
-  const words = readJsonSafe(WORDS_PATH, []);
+  const builtInWords = readJsonSafe(WORDS_PATH, []);
+  const customWords = loadCustomWords();
+  const words = mergeWordPool(builtInWords, customWords, settings.sourceMode);
 
   if (!Array.isArray(words) || words.length === 0) {
     emitEmpty(provider);

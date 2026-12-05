@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "sourceMode": "blend",
   "wordsPerDay": 6,
   "includeSpacedEcho": true,
   "echoCount": 4,

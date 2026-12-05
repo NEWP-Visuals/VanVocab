@@ -3,7 +3,7 @@
   "name": "vanvocab",
   "displayName": "VanVocab",
   "version": "1.0.0",
-  "description": "Inline working-vocabulary builder inspired by Mr. Van Meter — weaves a daily cohort of expressive English words and spaced-recall callbacks into chat with dotted-underline multi-definition hover popups.",
+  "description": "Inline working-vocabulary builder inspired by Mr. Van Meter — sprinkles a daily or agent-curated set of expressive English words and spaced-recall callbacks into chat with dotted-underline multi-definition hover popups.",
   "logo": "assets/logo.svg",
   "author": "NEWP",
   "license": "MIT",
@@ -11,7 +11,7 @@
   "repository": "https://github.com/NEWP-Visuals/VanVocab",
   "suggestedPrompts": [
     "Show today's VanVocab words, pronunciations, definitions, and example sentences",
-    "Reroll today's VanVocab cohort for a fresh set of words",
-    "Preview tomorrow's VanVocab cohort and spaced-recall schedule"
+    "Curate my VanVocab list: add, pin, or focus on a custom set of words",
+    "Reroll today's VanVocab cohort or preview tomorrow's spaced-recall schedule"
   ]
 }
