@@ -7,7 +7,7 @@ description: Inspect, curate, add, pin, exclude, reroll, or customize VanVocab v
 
 VanVocab weaves a daily or custom-curated cohort of expressive English words (plus multi-day spaced-recall callbacks) into Antigravity's user-facing prose via 1-for-1 plain-English swap triggers, paired with dotted-underline multi-definition hover popups (`rules/AGENTS.md`) where the active sense used in that sentence is highlighted in bold.
 
-All user state (`custom-words.json`, `settings.json`, pins, exclusions, rerolls, and spaced-recall history) persists in `~/.gemini/config/plugin-data/vanvocab/` (overridable with `VANVOCAB_DATA_DIR`), keeping both `SessionStart` hooks and CLI updates unified across plugin upgrades.
+All user state (`custom-words.json`, `settings.json`, `usage-ledger.json`, pins, exclusions, rerolls, and spaced-recall history) persists in `~/.gemini/config/plugin-data/vanvocab/` (overridable with `VANVOCAB_DATA_DIR`), keeping `SessionStart`/`PreInvocation`/`Stop` hooks and CLI updates unified across plugin upgrades. `Stop` hooks automatically track actual prose usage across today's cohort and 3 tapering recall waves (`1–3d`, 5-day break, `9–11d`, 10-day break, `22–24d`) to randomly spotlight least-used words and place overused words on soft cooldown.
 
 ## Locating & Running the CLI
 
@@ -29,7 +29,9 @@ All user state (`custom-words.json`, `settings.json`, pins, exclusions, rerolls,
 
 ### CLI Reference
 
-- `--status` — Show today's active words, spaced-recall echoes, mode, custom word count, and settings.
+- `--status` — Show today's active words, spaced-recall echoes, per-word usage counts, mode, custom word count, and settings.
+- `--backfill-today` — Scan today's Antigravity, Claude, and Codex transcripts to rebuild today's usage counts and re-sync.
+- `--reset-usage` — Clear today's usage counters in `usage-ledger.json` and re-sync immediately.
 - `--preview [YYYY-MM-DD]` — Preview tomorrow's cohort (default) or any `YYYY-MM-DD` date.
 - `--add <word> [--pos ...] [--pron ...] [--swap ...] [--def ...] [--forms ...] [--example ...] [--pin]` — Add or update a custom word.
 - `--upsert-json <json-or-@file>` — Batch-add or update custom words from JSON.

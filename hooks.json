@@ -6,6 +6,20 @@
         "command": "node ./scripts/vanvocab.cjs --provider gemini --event SessionStart",
         "timeout": 5
       }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/vanvocab.cjs --provider gemini --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/vanvocab.cjs --provider gemini --event Stop",
+        "timeout": 5
+      }
     ]
   }
 }

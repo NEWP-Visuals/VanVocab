@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "vanvocab",
   "displayName": "VanVocab",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Inline working-vocabulary builder inspired by Mr. Van Meter — sprinkles a daily or agent-curated set of expressive English words and spaced-recall callbacks into chat with dotted-underline multi-definition hover popups.",
   "logo": "assets/logo.svg",
   "author": "NEWP",

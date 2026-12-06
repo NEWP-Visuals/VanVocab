@@ -29,7 +29,7 @@ Checksum validation helps fortify the asset updater against truncated downloads.
 
 - **Agent Word Curation:** Ask the agent in chat to add, update, pin, or curate a specific set of target words (`custom-words.json`), or set `--mode custom` to cycle only your list.
 - **600-Word Starter Bank:** Supplies 200 verbs, 200 adjectives, and 200 nouns in `data/words.json`, ready to use alone or blended with custom words.
-- **Spaced Recall:** Prioritizes 6 daily words and cycles 4 words from `1`, `3`, `7`, and `14` days ago.
+- **Spaced Recall & Usage Balancing:** Prioritizes 6 daily words and circulates prior cohorts across 3 tapering waves (`1–3d`, 5-day rest, `9–11d`, 10-day rest, `22–24d`), while `Stop` hooks track real per-word prose usage across turns to randomly spotlight least-used words and place overused words on soft cooldown.
 - **Daily Rollover:** Updates `rules/AGENTS.md` at `04:00` local time through the `SessionStart` hook in `hooks.json`.
 - **Code Protection:** Applies word swaps only to English prose, never to code, commands, links, or commit messages.
 - **Persistent State:** Saves custom words, user settings, pinned words, excluded words, and history in `~/.gemini/config/plugin-data/vanvocab/`.
@@ -70,7 +70,9 @@ Type `/vanvocab` in chat, or run the CLI from the plugin directory:
 
 | Command | Action |
 | :--- | :--- |
-| `node ./scripts/vanvocab.cjs --status` | Show today's active words, spaced-recall words, mode, and settings. |
+| `node ./scripts/vanvocab.cjs --status` | Show today's active words, spaced-recall words, usage counts, mode, and settings. |
+| `node ./scripts/vanvocab.cjs --backfill-today` | Scan today's Antigravity, Claude, and Codex transcripts to backfill usage counts. |
+| `node ./scripts/vanvocab.cjs --reset-usage` | Reset today's tracked usage counts and re-sync rule files. |
 | `node ./scripts/vanvocab.cjs --preview [YYYY-MM-DD]` | Preview tomorrow's cohort or a specific date. |
 | `node ./scripts/vanvocab.cjs --add <word> [--pos ...] [--pron ...] [--swap ...] [--def ...] [--pin]` | Add or update a custom word in `custom-words.json`. |
 | `node ./scripts/vanvocab.cjs --upsert-json <json-or-@file>` | Batch-add or update custom words from JSON. |

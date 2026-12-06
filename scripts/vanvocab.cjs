@@ -23,6 +23,7 @@ const REROLLS_PATH = path.join(DATA_DIR, 'rerolls.json');
 const SYNC_STATE_PATH = path.join(DATA_DIR, 'sync-state.json');
 const HISTORY_PATH = path.join(DATA_DIR, 'cohort-history.json');
 const INSTALL_META_PATH = path.join(DATA_DIR, 'install-meta.json');
+const USAGE_LEDGER_PATH = path.join(DATA_DIR, 'usage-ledger.json');
 
 const GEMINI_RULE_PATH = path.join(PLUGIN_ROOT, 'rules', 'AGENTS.md');
 const CLAUDE_RULE_PATH = path.join(os.homedir(), '.claude', 'CLAUDE.md');
@@ -30,11 +31,47 @@ const CODEX_RULE_PATH = path.join(os.homedir(), '.codex', 'AGENTS.md');
 
 const MARKER_START = '<!-- VANVOCAB:START -->';
 const MARKER_END = '<!-- VANVOCAB:END -->';
-const RULE_TEMPLATE_VERSION = 'vanvocab-v2';
+const RULE_TEMPLATE_VERSION = 'vanvocab-v3';
 const LEDGER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_ECHO_LAGS = [1, 3, 7, 14];
+const USAGE_RETENTION_DAYS = 35;
+const MAX_PROCESSED_TURNS_PER_DAY = 400;
+const LEGACY_V1_ECHO_LAGS_JSON = JSON.stringify([1, 3, 7, 14]);
+const DEFAULT_ECHO_WAVES = [
+  // Wave 1: 3-day taper immediately after Day 0 introduction
+  { lag: 1,  wave: 1, dayInWave: 1, waveStartLag: 1,  slots: 2, maxPerWord: 3, dailyCohortCap: 10, weight: 0.55 },
+  { lag: 2,  wave: 1, dayInWave: 2, waveStartLag: 1,  slots: 1, maxPerWord: 2, dailyCohortCap: 5,  weight: 0.35 },
+  { lag: 3,  wave: 1, dayInWave: 3, waveStartLag: 1,  slots: 1, maxPerWord: 1, dailyCohortCap: 3,  weight: 0.20 },
+  // 5 rest days off (lags 4, 5, 6, 7, 8)
+  // Wave 2: Reintroduce after 5-day break with gentler 3-day taper
+  { lag: 9,  wave: 2, dayInWave: 1, waveStartLag: 9,  slots: 1, maxPerWord: 1, dailyCohortCap: 3,  weight: 0.15 },
+  { lag: 10, wave: 2, dayInWave: 2, waveStartLag: 9,  slots: 1, maxPerWord: 1, dailyCohortCap: 2,  weight: 0.10 },
+  { lag: 11, wave: 2, dayInWave: 3, waveStartLag: 9,  slots: 1, maxPerWord: 1, dailyCohortCap: 1,  weight: 0.06 },
+  // 10 rest days off (lags 12..21)
+  // Wave 3: Reintroduce after 10-day break with lightest 3-day taper
+  { lag: 22, wave: 3, dayInWave: 1, waveStartLag: 22, slots: 1, maxPerWord: 1, dailyCohortCap: 2,  weight: 0.08 },
+  { lag: 23, wave: 3, dayInWave: 2, waveStartLag: 22, slots: 1, maxPerWord: 1, dailyCohortCap: 1,  weight: 0.05 },
+  { lag: 24, wave: 3, dayInWave: 3, waveStartLag: 22, slots: 1, maxPerWord: 1, dailyCohortCap: 1,  weight: 0.03 },
+];
+const DEFAULT_ECHO_WAVE_BY_LAG = new Map(DEFAULT_ECHO_WAVES.map((w) => [w.lag, w]));
+const DEFAULT_ECHO_LAGS = DEFAULT_ECHO_WAVES.map((w) => w.lag);
 const HISTORY_RETENTION_DAYS = 120;
 const REROLL_RETENTION_DAYS = 60;
+
+function getEchoWaveSpec(lag) {
+  if (DEFAULT_ECHO_WAVE_BY_LAG.has(lag)) {
+    return DEFAULT_ECHO_WAVE_BY_LAG.get(lag);
+  }
+  return {
+    lag,
+    wave: lag <= 3 ? 1 : (lag <= 11 ? 2 : 3),
+    dayInWave: 1,
+    waveStartLag: lag,
+    slots: 1,
+    maxPerWord: lag <= 2 ? 2 : 1,
+    dailyCohortCap: lag <= 3 ? 4 : 2,
+    weight: Math.max(0.03, 0.45 / Math.sqrt(Math.max(1, lag))),
+  };
+}
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -169,7 +206,9 @@ function loadSettings(nowMs = Date.now()) {
         .map((n) => Math.round(Number(n)))
         .filter((n) => Number.isFinite(n) && n >= 1 && n <= 90)
     )].sort((a, b) => a - b);
-    if (parsedLags.length > 0) echoLags = parsedLags;
+    if (parsedLags.length > 0 && JSON.stringify(parsedLags) !== LEGACY_V1_ECHO_LAGS_JSON) {
+      echoLags = parsedLags;
+    }
   }
 
   const todayFallback = getStudyDate(nowMs, rolloverHourLocal);
@@ -393,8 +432,10 @@ function recordCohortInHistory(history, studyDate, cohort) {
   return dirty;
 }
 
-function selectSpacedEchoes(studyDate, settings, rerollsMap, words, byWord, excludedSet, seen, historyMap) {
-  if (!settings.includeSpacedEcho || settings.echoCount <= 0) return [];
+function evaluateEchoHorizons(studyDate, settings, rerollsMap, words, byWord, excludedSet, seenPrimary, historyMap, usageLedger) {
+  if (!settings.includeSpacedEcho || settings.echoCount <= 0) {
+    return { horizons: [], allEchoPoolWords: [] };
+  }
 
   const getPriorCohortWords = (priorDate) => {
     const recorded = historyMap?.[priorDate];
@@ -408,74 +449,144 @@ function selectSpacedEchoes(studyDate, settings, rerollsMap, words, byWord, excl
     return selectBaseCohort(words, priorDate, settings.wordsPerDay, excludedSet, rerollOffset);
   };
 
-  const echoes = [];
-  const pickedPerDate = new Map();
+  const claimedAcrossHorizons = new Set(seenPrimary);
+  const allEchoPoolWords = [];
+  const horizons = [];
+  const dayUsage = getDayUsage(usageLedger || {}, studyDate);
+  const todayCounts = dayUsage.counts || {};
+  const lastUsedSeq = dayUsage.lastUsedSeq || {};
+  const turnSeq = Number(dayUsage.turnSeq || 0);
 
-  // Pass 1: Scheduled spaced horizons (e.g. 1d, 3d, 7d, 14d)
-  for (let slotIdx = 0; slotIdx < settings.echoLags.length && echoes.length < settings.echoCount; slotIdx++) {
-    const lag = settings.echoLags[slotIdx];
+  for (const lag of settings.echoLags) {
     const priorDate = shiftYmd(studyDate, -lag);
     if (priorDate < settings.studyStartDate || priorDate >= studyDate) continue;
 
+    const spec = getEchoWaveSpec(lag);
     const priorWords = getPriorCohortWords(priorDate);
     if (priorWords.length === 0) continue;
 
-    const perm = shuffled(priorWords, `lexicon-recall-v1:${priorDate}`);
-    const startIdx = slotIdx % perm.length;
-    let pick = null;
-    for (let offset = 0; offset < perm.length; offset++) {
-      const candidate = perm[(startIdx + offset) % perm.length];
-      if (candidate && candidate.word && !seen.has(candidate.word.toLowerCase())) {
-        pick = candidate;
-        break;
+    const cohortItems = [];
+    for (const w of priorWords) {
+      const key = String(w?.word || '').toLowerCase();
+      if (!key || claimedAcrossHorizons.has(key)) continue;
+      claimedAcrossHorizons.add(key);
+
+      const entry = {
+        ...w,
+        echoDaysAgo: lag,
+        echoDate: priorDate,
+        echoWave: spec.wave,
+        echoDayInWave: spec.dayInWave,
+        echoMaxPerWord: spec.maxPerWord,
+      };
+      allEchoPoolWords.push(entry);
+
+      let wavePriorHits = 0;
+      for (let d = spec.waveStartLag; d < lag; d++) {
+        const waveDate = shiftYmd(priorDate, d);
+        if (waveDate >= studyDate) break;
+        wavePriorHits += Number(usageLedger?.[waveDate]?.counts?.[key] || 0);
+      }
+
+      const todayHits = Number(todayCounts[key] || 0);
+      cohortItems.push({ entry, key, todayHits, wavePriorHits });
+    }
+    if (cohortItems.length === 0) continue;
+
+    let rawTodayHits = 0;
+    let cappedTodayHits = 0;
+    const eligibleWords = [];
+    for (const item of cohortItems) {
+      rawTodayHits += item.todayHits;
+      cappedTodayHits += Math.min(item.todayHits, spec.maxPerWord);
+      if (item.todayHits < spec.maxPerWord) {
+        eligibleWords.push(item);
       }
     }
-    if (!pick) continue;
 
-    seen.add(pick.word.toLowerCase());
-    pickedPerDate.set(priorDate, (pickedPerDate.get(priorDate) || 0) + 1);
-    echoes.push({ ...pick, echoDaysAgo: lag, echoDate: priorDate });
+    const remainingQuota = Math.max(0, spec.dailyCohortCap - cappedTodayHits);
+    horizons.push({
+      spec,
+      priorDate,
+      cohortItems,
+      eligibleWords,
+      rawTodayHits,
+      cappedTodayHits,
+      remainingQuota,
+      turnSeq,
+      lastUsedSeq,
+      todayCounts,
+    });
   }
 
-  // Pass 2: Young-history / sparse backfill when fewer than echoCount horizons are mature
-  if (echoes.length < settings.echoCount) {
-    const maxHorizon = Math.max(...settings.echoLags, 14);
-    const validPriorDates = [];
-    for (let d = 1; d <= maxHorizon; d++) {
-      const priorDate = shiftYmd(studyDate, -d);
-      if (priorDate >= settings.studyStartDate && priorDate < studyDate) {
-        validPriorDates.push({ lag: d, priorDate });
-      }
-    }
-
-    while (echoes.length < settings.echoCount && validPriorDates.length > 0) {
-      validPriorDates.sort((a, b) => {
-        const countDiff = (pickedPerDate.get(a.priorDate) || 0) - (pickedPerDate.get(b.priorDate) || 0);
-        return countDiff !== 0 ? countDiff : a.lag - b.lag;
-      });
-
-      let added = false;
-      for (const entry of validPriorDates) {
-        const priorWords = getPriorCohortWords(entry.priorDate);
-        if (priorWords.length === 0) continue;
-        const perm = shuffled(priorWords, `lexicon-recall-fill:${studyDate}:${entry.priorDate}`);
-        const pick = perm.find((w) => w && w.word && !seen.has(w.word.toLowerCase()));
-        if (!pick) continue;
-
-        seen.add(pick.word.toLowerCase());
-        pickedPerDate.set(entry.priorDate, (pickedPerDate.get(entry.priorDate) || 0) + 1);
-        echoes.push({ ...pick, echoDaysAgo: entry.lag, echoDate: entry.priorDate });
-        added = true;
-        break;
-      }
-      if (!added) break;
-    }
-  }
-
-  return echoes;
+  return { horizons, allEchoPoolWords };
 }
 
-function resolveCohort(studyDate, settings, rerollsMap, words, historyMap = null) {
+function selectSpacedEchoes(studyDate, settings, rerollsMap, words, byWord, excludedSet, seenPrimary, historyMap, usageLedger = null, seedStr = '') {
+  const { horizons, allEchoPoolWords } = evaluateEchoHorizons(
+    studyDate,
+    settings,
+    rerollsMap,
+    words,
+    byWord,
+    excludedSet,
+    seenPrimary,
+    historyMap,
+    usageLedger
+  );
+  if (horizons.length === 0) {
+    return { echoes: [], allEchoPoolWords, horizons };
+  }
+
+  const rng = mulberry32(fnv1a(String(seedStr || `${studyDate}:echo`)));
+  const tickets = [];
+
+  for (const h of horizons) {
+    if (h.remainingQuota <= 0 || h.eligibleWords.length === 0) continue;
+    const ranked = h.eligibleWords
+      .map((item) => {
+        const recent = h.turnSeq > 0 && Number(h.lastUsedSeq[item.key] || 0) >= h.turnSeq ? 3 : 0;
+        const score = item.todayHits * 10 + item.wavePriorHits * 2 + recent + rng() * 0.9;
+        return { ...item, score };
+      })
+      .sort((a, b) => a.score - b.score);
+
+    const k = Math.min(h.spec.slots, h.remainingQuota, ranked.length);
+    for (let idx = 0; idx < k; idx++) {
+      const weight = idx === 0
+        ? h.spec.weight * (1 + h.remainingQuota * 0.25)
+        : h.spec.weight * 0.65 * (1 + h.remainingQuota * 0.15);
+      tickets.push({
+        wordEntry: ranked[idx].entry,
+        weight: Math.max(0.001, weight),
+      });
+    }
+  }
+
+  const echoes = [];
+  const remainingTickets = tickets.slice();
+  while (echoes.length < settings.echoCount && remainingTickets.length > 0) {
+    let totalWeight = 0;
+    for (const t of remainingTickets) totalWeight += t.weight;
+    let pickIdx = 0;
+    if (totalWeight > 0) {
+      let r = rng() * totalWeight;
+      for (let i = 0; i < remainingTickets.length; i++) {
+        r -= remainingTickets[i].weight;
+        if (r <= 0) {
+          pickIdx = i;
+          break;
+        }
+      }
+    }
+    const [picked] = remainingTickets.splice(pickIdx, 1);
+    if (picked?.wordEntry) echoes.push(picked.wordEntry);
+  }
+
+  return { echoes, allEchoPoolWords, horizons };
+}
+
+function resolveCohort(studyDate, settings, rerollsMap, words, historyMap = null, usageLedger = null, seedStr = '') {
   const excludedSet = new Set(settings.excludedWords);
   const byWord = new Map(words.map((w) => [w.word.toLowerCase(), w]));
   const rerollOffset = Number(rerollsMap?.[studyDate] || 0);
@@ -513,9 +624,20 @@ function resolveCohort(studyDate, settings, rerollsMap, words, historyMap = null
     chosen.push(item);
   }
 
-  const echoes = selectSpacedEchoes(studyDate, settings, rerollsMap, words, byWord, excludedSet, seen, history);
+  const { echoes, allEchoPoolWords, horizons } = selectSpacedEchoes(
+    studyDate,
+    settings,
+    rerollsMap,
+    words,
+    byWord,
+    excludedSet,
+    seen,
+    history,
+    usageLedger,
+    seedStr
+  );
 
-  return { cohort: chosen, echoes, rerollOffset };
+  return { cohort: chosen, echoes, allEchoPoolWords, horizons, rerollOffset };
 }
 
 function posShort(pos) {
@@ -545,15 +667,185 @@ function getSwapText(w) {
   return conciseGloss(w?.definition || w?.word || '', 32);
 }
 
-function formatRuleBlock(studyDate, cohort, echoes, enabled, provider = 'plain') {
+function loadUsageLedger() {
+  const raw = readJsonSafe(USAGE_LEDGER_PATH, {});
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function normalizeDayUsage(entry) {
+  const src = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
+  const counts = {};
+  if (src.counts && typeof src.counts === 'object' && !Array.isArray(src.counts)) {
+    for (const [k, v] of Object.entries(src.counts)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) counts[String(k).toLowerCase()] = Math.round(n);
+    }
+  }
+  const lastUsedSeq = {};
+  if (src.lastUsedSeq && typeof src.lastUsedSeq === 'object' && !Array.isArray(src.lastUsedSeq)) {
+    for (const [k, v] of Object.entries(src.lastUsedSeq)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) lastUsedSeq[String(k).toLowerCase()] = Math.round(n);
+    }
+  }
+  const processedTurns = Array.isArray(src.processedTurns)
+    ? src.processedTurns.map((x) => String(x)).filter(Boolean).slice(-MAX_PROCESSED_TURNS_PER_DAY)
+    : [];
+  const turnSeqRaw = Number(src.turnSeq);
+  return {
+    turnSeq: Number.isFinite(turnSeqRaw) && turnSeqRaw > 0 ? Math.round(turnSeqRaw) : 0,
+    counts,
+    lastUsedSeq,
+    processedTurns,
+  };
+}
+
+function getDayUsage(usageLedger, studyDate) {
+  return normalizeDayUsage(usageLedger?.[studyDate]);
+}
+
+function pruneUsageLedger(usageLedger, studyDate) {
+  let dirty = false;
+  const cutoff = shiftYmd(studyDate, -USAGE_RETENTION_DAYS);
+  for (const k of Object.keys(usageLedger)) {
+    if (!isValidYmd(k) || k < cutoff) {
+      delete usageLedger[k];
+      dirty = true;
+      continue;
+    }
+    if (k < studyDate && usageLedger[k] && typeof usageLedger[k] === 'object') {
+      if ('processedTurns' in usageLedger[k]) {
+        delete usageLedger[k].processedTurns;
+        dirty = true;
+      }
+      if ('lastUsedSeq' in usageLedger[k]) {
+        delete usageLedger[k].lastUsedSeq;
+        dirty = true;
+      }
+    }
+  }
+  return dirty;
+}
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripNonProseForCounting(rawText) {
+  return String(rawText || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(/\]\([^)\n]*\)/g, '] ')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, '');
+}
+
+function countActiveWordHits(rawText, activeWords) {
+  const cleaned = stripNonProseForCounting(rawText);
+  if (!cleaned.trim() || !Array.isArray(activeWords) || activeWords.length === 0) return {};
+  const hits = {};
+  const seenWords = new Set();
+  for (const w of activeWords) {
+    if (!w || !w.word) continue;
+    const key = String(w.word).toLowerCase().trim();
+    if (!key || seenWords.has(key)) continue;
+    seenWords.add(key);
+
+    const formSet = new Set([key]);
+    if (Array.isArray(w.forms)) {
+      for (const f of w.forms) {
+        const cleanForm = String(f || '').toLowerCase().trim();
+        if (cleanForm) formSet.add(cleanForm);
+      }
+    }
+    const formsPattern = [...formSet]
+      .sort((a, b) => b.length - a.length)
+      .map(escapeRegex)
+      .join('|');
+    if (!formsPattern) continue;
+
+    const re = new RegExp(`\\b(?:${formsPattern})\\b`, 'gi');
+    const matches = cleaned.match(re);
+    if (matches && matches.length > 0) {
+      hits[key] = matches.length;
+    }
+  }
+  return hits;
+}
+
+function rankCohortAndEchoes(cohort, echoes, dayUsage, seedStr) {
+  const counts = dayUsage?.counts || {};
+  const lastUsedSeq = dayUsage?.lastUsedSeq || {};
+  const turnSeq = Number(dayUsage?.turnSeq || 0);
+  const rng = mulberry32(fnv1a(String(seedStr || 'vanvocab')));
+
+  const scoreItem = (entry) => {
+    const key = String(entry?.word || '').toLowerCase();
+    const count = Number(counts[key] || 0);
+    const recentPenalty = (turnSeq > 0 && Number(lastUsedSeq[key] || 0) >= turnSeq) ? 0.6 : 0;
+    const jitter = rng() * 0.45;
+    return { entry, key, count, score: count + recentPenalty + jitter };
+  };
+
+  const sortedCohort = (Array.isArray(cohort) ? cohort : []).map(scoreItem).sort((a, b) => a.score - b.score);
+  const spotlightCount = Math.min(3, sortedCohort.length);
+  const spotlight = shuffled(sortedCohort.slice(0, spotlightCount).map((x) => x.entry), `${seedStr}:spot`);
+  const anchorCount = sortedCohort.length > 1 ? sortedCohort[1].count : (sortedCohort[0]?.count || 0);
+  const cooldownFloor = anchorCount + 2;
+
+  const activeCohort = [];
+  const cooldownCohort = [];
+  for (const item of sortedCohort.slice(spotlightCount)) {
+    if (item.count >= cooldownFloor) cooldownCohort.push(item.entry);
+    else activeCohort.push(item.entry);
+  }
+
+  const freshEchoes = Array.isArray(echoes) ? echoes.slice() : [];
+  const cooldownEchoes = [];
+
+  const cooldownSet = new Set(cooldownCohort.map((w) => String(w.word).toLowerCase()));
+  const spotlightSet = new Set(spotlight.map((w) => String(w.word).toLowerCase()));
+
+  return { spotlight, activeCohort, cooldownCohort, freshEchoes, cooldownEchoes, cooldownSet, spotlightSet };
+}
+
+function formatRuleBlock(studyDate, cohort, echoes, enabled, provider = 'plain', dayUsage = null, jitterSeed = '') {
   if (!enabled || cohort.length === 0) {
     return `${MARKER_START}\n<!-- VanVocab disabled -->\n${MARKER_END}`;
   }
 
+  const counts = dayUsage?.counts || {};
+  const effectiveSeed = jitterSeed || `${studyDate}:${dayUsage?.turnSeq || 0}`;
+  const {
+    spotlight,
+    activeCohort,
+    cooldownCohort,
+    freshEchoes,
+    cooldownEchoes,
+  } = rankCohortAndEchoes(cohort, echoes, dayUsage, effectiveSeed);
+
   const hasEchoes = echoes.length > 0;
   const intro = hasEchoes
-    ? 'In every substantive user-facing reply (`>=2` sentences, including post-execution summaries), swap 2–3 plain defaults 1-for-1—**prioritizing today\'s cohort** (2+ swaps) while **occasionally cycling in 0–1 spaced-recall word** (~every 2–3 replies when its trigger fits naturally, never crowding out today\'s words):'
-    : 'In every substantive user-facing reply (`>=2` sentences, including post-execution summaries), swap 2–3 plain defaults 1-for-1 with today\'s cohort:';
+    ? 'In every substantive user-facing reply (`>=2` sentences, including post-execution summaries), swap 2–3 plain defaults 1-for-1—**prioritizing today\'s spotlight** (2+ swaps) while **occasionally cycling in 0–1 spaced-recall word** (~every 2–3 replies when its trigger fits naturally, never crowding out today\'s underused words):'
+    : 'In every substantive user-facing reply (`>=2` sentences, including post-execution summaries), swap 2–3 plain defaults 1-for-1, prioritizing today\'s spotlight:';
+
+  const formatCohortLine = (w) => {
+    const swap = getSwapText(w);
+    const gloss = conciseGloss(w.definition, 68);
+    const pron = w.pronunciation ? `, ${w.pronunciation}` : '';
+    const count = Number(counts[String(w.word).toLowerCase()] || 0);
+    return `- \`${swap}\` -> \`${w.word}\` (${posShort(w.pos)}${pron}: ${gloss}; ${count}x today)`;
+  };
+
+  const formatEchoLine = (w) => {
+    const swap = getSwapText(w);
+    const gloss = conciseGloss(w.definition, 68);
+    const pron = w.pronunciation ? `, ${w.pronunciation}` : '';
+    const count = Number(counts[String(w.word).toLowerCase()] || 0);
+    const cap = Number(w.echoMaxPerWord || 1);
+    const waveTag = `W${w.echoWave || 1}·${w.echoDaysAgo || 1}d ago`;
+    return `- \`${swap}\` -> \`${w.word}\` (${posShort(w.pos)}${pron}, ${waveTag}: ${gloss}; ${count}/${cap}x today)`;
+  };
 
   const lines = [
     MARKER_START,
@@ -561,39 +853,46 @@ function formatRuleBlock(studyDate, cohort, echoes, enabled, provider = 'plain')
     '',
     intro,
     '',
-    hasEchoes ? 'Today\'s cohort (primary):' : 'Today\'s cohort:',
+    'Today\'s priority spotlight (least-used & randomly rotated — check these first):',
   ];
 
-  for (const w of cohort) {
-    const swap = getSwapText(w);
-    const gloss = conciseGloss(w.definition, 68);
-    const pron = w.pronunciation ? `, ${w.pronunciation}` : '';
-    lines.push(`- \`${swap}\` -> \`${w.word}\` (${posShort(w.pos)}${pron}: ${gloss})`);
+  for (const w of spotlight) {
+    lines.push(formatCohortLine(w));
+  }
+
+  if (activeCohort.length > 0) {
+    lines.push('');
+    lines.push('Also active in today\'s cohort:');
+    for (const w of activeCohort) {
+      lines.push(formatCohortLine(w));
+    }
+  }
+
+  if (cooldownCohort.length > 0) {
+    lines.push('');
+    lines.push('Soft cooldown (already 2+ uses ahead today — skip unless no spotlight/active word genuinely fits):');
+    for (const w of cooldownCohort) {
+      lines.push(formatCohortLine(w));
+    }
   }
 
   if (hasEchoes) {
     lines.push('');
-    lines.push('Spaced recall (prior days — weave in 0–1 occasionally to reinforce working memory):');
-    for (const w of echoes) {
-      const swap = getSwapText(w);
-      const gloss = conciseGloss(w.definition, 68);
-      const pron = w.pronunciation ? `, ${w.pronunciation}` : '';
-      lines.push(`- \`${swap}\` -> \`${w.word}\` (${posShort(w.pos)}${pron}, ${w.echoDaysAgo || 1}d ago: ${gloss})`);
+    lines.push('Spaced recall (prior days — weave in 0–1 occasionally, favoring least-used):');
+    for (const w of freshEchoes) {
+      lines.push(formatEchoLine(w));
     }
   }
 
   lines.push('');
   lines.push('Rules:');
-  const rotateClause = hasEchoes
-    ? 'rotate across today\'s cohort over consecutive turns and sprinkle spaced-recall words periodically'
-    : 'rotate across today\'s cohort over consecutive turns';
-  lines.push(`- **1-for-1 precision, zero length inflation:** Substitute grammatical forms (\`-s\`, \`-ed\`, \`-ing\`, \`-ly\`) directly where the plain sense already occurs; ${rotateClause}; skip any word whose meaning does not genuinely fit.`);
+  lines.push('- **1-for-1 precision, zero length inflation:** Substitute grammatical forms (`-s`, `-ed`, `-ing`, `-ly`) directly where the swap trigger or stated definition sense genuinely fits 1-for-1; prioritize spotlight/underused words over soft-cooldown words, and skip any word whose meaning does not genuinely fit.');
 
   if (provider === 'gemini') {
-    lines.push('- **Dotted-underline multi-sense hover popup (Antigravity prose ONLY):** Wrap each swapped vocabulary word inline as `<span title="lemma  (PRONUNCIATION)&#10;&#10;▸ 𝟭. (𝗽𝗼𝘀.) 𝗔𝗰𝘁𝗶𝘃𝗲 𝘀𝗲𝗻𝘀𝗲 𝘂𝘀𝗲𝗱 𝗶𝗻 𝘁𝗵𝗶𝘀 𝘀𝗲𝗻𝘁𝗲𝗻𝗰𝗲.&#10;&#10;2. (pos.) Other distinct dictionary sense (include all genuine senses across parts of speech, numbered 1..N)." style="text-decoration: underline dotted; text-underline-offset: 3px; cursor: help">word</span>`. Prefix `▸ ` and render **only** the numbered definition row (whichever sense `1..N` matches how the word is used in that sentence) in Unicode Mathematical Sans-Serif Bold (`𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵 𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭 𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇`), keeping all other definition rows in normal weight. Keep the `<span>` on one Markdown line using `&#10;&#10;` for blank-line spacing, never put raw `"` or `>` or literal line breaks inside `title`, and never announce, bold, quote, or meta-comment on the word in prose.');
+    lines.push('- **Dotted-underline multi-sense hover popup (Antigravity prose ONLY):** Wrap each swapped vocabulary word inline as `<span title="lemma  (PRONUNCIATION)&#10;&#10;▸ 𝟭. (𝗽𝗼𝘀.) 𝗔𝗰𝘁𝗶𝘃𝗲 𝘀𝗲𝗻𝘀𝗲 𝘂𝘀𝗲𝗱 𝗶𝗻 𝘁𝗵𝗶𝘀 𝘀𝗲𝗻𝘁𝗲𝗻𝗰𝗲.&#10;&#10;2. (pos.) Other distinct dictionary sense (include all genuine senses across parts of speech, numbered 1..N)." style="text-decoration: underline dotted; text-underline-offset: 3px; cursor: help">word</span>`. Prefix `▸ ` and render **only** the numbered definition row (whichever sense `1..N` matches how the word is used in that sentence) in Unicode Mathematical Sans-Serif Bold (`𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵 𝗔𝗕𝗖𝗗𝗘𝗙𝗚𝗛𝗜𝗝𝗞𝗟𝗠𝗡𝗢𝗣𝗤𝗥𝗦𝗧𝗨𝗩𝗪𝗫𝗬𝗭 𝗮𝗯𝗰𝗱𝗲𝗳𝗴𝗵𝗶𝗷𝗸𝗹𝗺𝗻𝗼𝗽𝗾𝗿𝘀𝘁𝘂𝘃𝘄𝘅𝘆𝘇`), keeping all other definition rows in normal weight. Keep the `<span>` on one Markdown line using `&#10;&#10;` for blank-line spacing, never put raw `"` or `>` or literal line breaks inside `title`, and never announce, bold, quote, mention usage counts, or meta-comment on the word in prose.');
     lines.push('- **User-facing English prose ONLY:** Strictly exclude vocabulary swaps and `<span>` tags from source code, inline code backticks, fenced blocks, Mermaid labels, headings, file links, identifiers, comments, commit messages, worker/subagent briefs, ASD-STE100 manuals/changelogs, and terse ASG collab/wake messages.');
   } else {
-    lines.push('- **Invisible:** Never announce, bold, quote, or flag vocabulary words.');
+    lines.push('- **Invisible:** Never announce, bold, quote, flag vocabulary words, or mention usage counts.');
     lines.push('- **User-facing English prose ONLY:** Strictly exclude from source code, identifiers, comments, commit messages, worker/subagent briefs, ASD-STE100 manuals/changelogs, and terse ASG collab/wake messages.');
   }
 
@@ -622,13 +921,18 @@ function upsertMarkedSection(existingText, newBlock, legacyRegex) {
   return `${trimmed}\n\n${newBlock}\n`;
 }
 
-function computeSyncSignature(studyDate, settings, cohort, echoes) {
+function computeSyncSignature(studyDate, settings, cohort, echoes, dayUsage = null, jitterSeed = '') {
+  const counts = dayUsage?.counts || {};
+  const activeCounts = [...cohort, ...echoes].map((w) => [w.word, Number(counts[String(w.word).toLowerCase()] || 0)]);
   const payload = JSON.stringify({
     v: RULE_TEMPLATE_VERSION,
     studyDate,
     enabled: settings.enabled,
     sourceMode: settings.sourceMode,
     syncOtherProviders: settings.syncOtherProviders,
+    turnSeq: Number(dayUsage?.turnSeq || 0),
+    jitterSeed: String(jitterSeed || ''),
+    activeCounts,
     cohort: cohort.map((w) => [w.word, w.swap || '', w.pronunciation || '', w.definition || '']),
     echoes: echoes.map((w) => [w.word, w.swap || '', w.pronunciation || '', w.echoDaysAgo || 1, w.definition || '']),
   });
@@ -646,9 +950,14 @@ function syncRuleFiles(studyDate, settings, rerolls, words, options = {}) {
     ? ensureHistoryBackfilled(history, studyDate, settings, rerolls, words, excludedSet)
     : false;
 
-  const { cohort, echoes } = settings.enabled
-    ? resolveCohort(studyDate, settings, rerolls, words, history)
-    : { cohort: [], echoes: [] };
+  const usageLedger = options.usageLedger || loadUsageLedger();
+  const dayUsage = options.dayUsage || getDayUsage(usageLedger, studyDate);
+  const jitterSeed = options.jitterSeed || `${studyDate}:${dayUsage.turnSeq || 0}`;
+  const geminiOnly = Boolean(options.geminiOnly);
+
+  const { cohort, echoes, allEchoPoolWords, horizons } = settings.enabled
+    ? resolveCohort(studyDate, settings, rerolls, words, history, usageLedger, jitterSeed)
+    : { cohort: [], echoes: [], allEchoPoolWords: [], horizons: [] };
 
   if (settings.enabled && recordCohortInHistory(history, studyDate, cohort)) {
     historyDirty = true;
@@ -657,7 +966,7 @@ function syncRuleFiles(studyDate, settings, rerolls, words, options = {}) {
     writeJsonAtomic(HISTORY_PATH, history);
   }
 
-  const signature = computeSyncSignature(studyDate, settings, cohort, echoes);
+  const signature = computeSyncSignature(studyDate, settings, cohort, echoes, dayUsage, jitterSeed);
   const prevState = readJsonSafe(SYNC_STATE_PATH, null);
 
   if (
@@ -667,14 +976,14 @@ function syncRuleFiles(studyDate, settings, rerolls, words, options = {}) {
     prevState.signature === signature &&
     fs.existsSync(GEMINI_RULE_PATH)
   ) {
-    return { synced: false, cohort, echoes };
+    return { synced: false, cohort, echoes, allEchoPoolWords, horizons, dayUsage };
   }
 
-  const geminiBlock = formatRuleBlock(studyDate, cohort, echoes, settings.enabled, 'gemini');
+  const geminiBlock = formatRuleBlock(studyDate, cohort, echoes, settings.enabled, 'gemini', dayUsage, jitterSeed);
   writeTextAtomic(GEMINI_RULE_PATH, `${geminiBlock}\n`);
 
-  if (settings.syncOtherProviders) {
-    const plainBlock = formatRuleBlock(studyDate, cohort, echoes, settings.enabled, 'plain');
+  if (!geminiOnly && settings.syncOtherProviders) {
+    const plainBlock = formatRuleBlock(studyDate, cohort, echoes, settings.enabled, 'plain', dayUsage, jitterSeed);
     const legacyDailyLexiconRe = /<!-- DAILY-LEXICON:START -->[\s\S]*?<!-- DAILY-LEXICON:END -->/;
 
     if (fs.existsSync(CLAUDE_RULE_PATH) || fs.existsSync(path.dirname(CLAUDE_RULE_PATH))) {
@@ -700,7 +1009,7 @@ function syncRuleFiles(studyDate, settings, rerolls, words, options = {}) {
     updatedAt: new Date().toISOString(),
   });
 
-  return { synced: true, cohort, echoes };
+  return { synced: true, cohort, echoes, allEchoPoolWords, horizons, dayUsage };
 }
 
 function ensureSynced(studyDate, settings, rerolls, words) {
@@ -771,6 +1080,10 @@ function parseCliArgs(argv) {
       out.cmd = 'list-custom';
     } else if (a === '--clear-custom') {
       out.cmd = 'clear-custom';
+    } else if (a === '--backfill-today') {
+      out.cmd = 'backfill-today';
+    } else if (a === '--reset-usage') {
+      out.cmd = 'reset-usage';
     } else if (a === '--mode' && args[i + 1]) {
       out.cmd = 'mode';
       out.modeArg = args[++i].toLowerCase().trim();
@@ -779,7 +1092,7 @@ function parseCliArgs(argv) {
   return out;
 }
 
-function clearTodayLedgerEntries(studyDate) {
+function clearTodayLedgerEntries(studyDate, options = { resetUsage: false }) {
   const ledger = readJsonSafe(LEDGER_PATH, {});
   let changed = false;
   for (const [k, v] of Object.entries(ledger)) {
@@ -789,30 +1102,76 @@ function clearTodayLedgerEntries(studyDate) {
     }
   }
   if (changed) writeJsonAtomic(LEDGER_PATH, ledger);
+
+  if (options && options.resetUsage) {
+    const usageLedger = loadUsageLedger();
+    if (Object.prototype.hasOwnProperty.call(usageLedger, studyDate)) {
+      delete usageLedger[studyDate];
+      writeJsonAtomic(USAGE_LEDGER_PATH, usageLedger);
+    }
+  }
 }
 
-function printStatusBlock(label, studyDate, cohort, echoes, settings, rerollOffset, customCount = 0) {
+function printStatusBlock(label, studyDate, cohort, echoes, settings, rerollOffset, customCount = 0, dayUsage = null, horizons = []) {
   console.log(`=== VanVocab (${label}: ${studyDate}${rerollOffset ? `, reroll #${rerollOffset}` : ''}) ===`);
   const echoSummary = settings.includeSpacedEcho
-    ? `${settings.echoCount} (lags: ${settings.echoLags.join(',')}d, floor: ${settings.studyStartDate})`
+    ? `${settings.echoCount} (waves: ${settings.echoLags.join(',')}d, floor: ${settings.studyStartDate})`
     : '0';
   console.log(`Settings: enabled=${settings.enabled} | mode=${settings.sourceMode} | customWords=${customCount} | wordsPerDay=${settings.wordsPerDay} | echoes=${echoSummary} | rollover=${String(settings.rolloverHourLocal).padStart(2, '0')}:00 local | crossSync=${settings.syncOtherProviders}`);
   if (settings.pinnedWords.length) console.log(`Pinned: ${settings.pinnedWords.join(', ')}`);
   if (settings.excludedWords.length) console.log(`Excluded: ${settings.excludedWords.join(', ')}`);
+
+  const counts = dayUsage?.counts || {};
+  const ranked = rankCohortAndEchoes(cohort, echoes, dayUsage, `${studyDate}:${dayUsage?.turnSeq || 0}`);
+  const primarySum = cohort.reduce((acc, w) => acc + Number(counts[String(w.word).toLowerCase()] || 0), 0);
+  const recallSum = horizons.reduce((acc, h) => acc + Number(h.rawTodayHits || 0), 0);
+  if (dayUsage) {
+    console.log(`Today's usage: primary=${primarySum} swaps, recall=${recallSum} swaps across ${dayUsage.turnSeq || 0} tracked turn(s)`);
+  }
   console.log('');
+
   cohort.forEach((w, idx) => {
+    const key = String(w.word).toLowerCase();
+    const used = Number(counts[key] || 0);
     const meta = [w.pos, w.pronunciation].filter(Boolean).join(', ');
-    const badges = `${w.pinned ? ' [pinned]' : ''}${w.custom ? ' [custom]' : ''}`;
+    const roleTag = ranked.spotlightSet.has(key) ? ' [spotlight]' : (ranked.cooldownSet.has(key) ? ' [cooldown]' : '');
+    const badges = `${w.pinned ? ' [pinned]' : ''}${w.custom ? ' [custom]' : ''}${roleTag} [used ${used}x today]`;
     console.log(`${idx + 1}. ${w.word} (${meta})${badges}`);
     if (w.swap) console.log(`   Swap:    ${w.swap}`);
     console.log(`   Meaning: ${w.definition}`);
     if (w.forms && w.forms.length) console.log(`   Forms:   ${w.forms.join(', ')}`);
     if (w.example) console.log(`   Example: "${w.example}"`);
   });
-  if (echoes.length) {
+
+  if (horizons.length > 0) {
     console.log('');
-    console.log('Spaced recall (prior days):');
-    echoes.forEach((w) => console.log(`- ${w.word} (${w.pos}${w.pronunciation ? `, ${w.pronunciation}` : ''}, ${w.echoDaysAgo || 1}d ago [${w.echoDate || shiftYmd(studyDate, -1)}]${w.swap ? `, swap: ${w.swap}` : ''}) — ${w.definition}`));
+    console.log('3-Wave Spaced Recall Horizons:');
+    for (const h of horizons) {
+      const wordTags = h.cohortItems
+        .map((item) => {
+          const cappedTag = item.todayHits >= h.spec.maxPerWord ? ' [cap]' : '';
+          return `${item.entry.word}(${item.todayHits}/${h.spec.maxPerWord}${cappedTag})`;
+        })
+        .join(', ');
+      const stateTag = h.remainingQuota <= 0 ? ' [resting: daily target met]' : ` [${h.remainingQuota} left]`;
+      console.log(`- Wave ${h.spec.wave} · ${h.spec.lag}d ago [${h.priorDate}]: ${h.cappedTodayHits}/${h.spec.dailyCohortCap} target${stateTag} — ${wordTags}`);
+    }
+  }
+
+  if (settings.includeSpacedEcho && settings.echoCount > 0) {
+    console.log('');
+    if (echoes.length) {
+      console.log('Spaced recall (active turn candidates):');
+      echoes.forEach((w) => {
+        const key = String(w.word).toLowerCase();
+        const used = Number(counts[key] || 0);
+        const cap = Number(w.echoMaxPerWord || 1);
+        console.log(`- ${w.word} (${w.pos}${w.pronunciation ? `, ${w.pronunciation}` : ''}, W${w.echoWave || 1}·${w.echoDaysAgo || 1}d ago [${w.echoDate || shiftYmd(studyDate, -1)}], used ${used}/${cap}x${w.swap ? `, swap: ${w.swap}` : ''}) — ${w.definition}`);
+      });
+    } else if (horizons.length > 0) {
+      console.log('Spaced recall (active turn candidates):');
+      console.log('- (all daily recall targets met — resting until tomorrow)');
+    }
   }
 }
 
@@ -837,15 +1196,36 @@ function runCli(cli) {
   }
 
   if (cli.cmd === 'status') {
-    const { cohort, echoes, rerollOffset } = resolveCohort(today, settings, rerolls, words);
-    printStatusBlock('Today', today, cohort, echoes, settings, rerollOffset, customWords.length);
+    const usageLedger = loadUsageLedger();
+    const dayUsage = getDayUsage(usageLedger, today);
+    const { cohort, echoes, horizons, rerollOffset } = resolveCohort(today, settings, rerolls, words, null, usageLedger, `${today}:${dayUsage.turnSeq || 0}`);
+    printStatusBlock('Today', today, cohort, echoes, settings, rerollOffset, customWords.length, dayUsage, horizons);
+    return;
+  }
+
+  if (cli.cmd === 'backfill-today') {
+    const { usageLedger, dayUsage } = backfillTodayUsage(today, settings, rerolls, words);
+    syncRuleFiles(today, settings, rerolls, words, { force: true, usageLedger, dayUsage });
+    const { cohort, echoes, horizons, rerollOffset } = resolveCohort(today, settings, rerolls, words, null, usageLedger, `${today}:${dayUsage.turnSeq || 0}`);
+    printStatusBlock('Backfilled', today, cohort, echoes, settings, rerollOffset, customWords.length, dayUsage, horizons);
+    return;
+  }
+
+  if (cli.cmd === 'reset-usage') {
+    clearTodayLedgerEntries(today, { resetUsage: true });
+    const usageLedger = loadUsageLedger();
+    const dayUsage = getDayUsage(usageLedger, today);
+    syncRuleFiles(today, settings, rerolls, words, { force: true, usageLedger, dayUsage });
+    const { cohort, echoes, horizons, rerollOffset } = resolveCohort(today, settings, rerolls, words, null, usageLedger, `${today}:0`);
+    printStatusBlock('Usage Reset', today, cohort, echoes, settings, rerollOffset, customWords.length, dayUsage, horizons);
     return;
   }
 
   if (cli.cmd === 'preview') {
     const targetDate = isValidYmd(cli.dateArg) ? cli.dateArg : shiftYmd(today, 1);
-    const { cohort, echoes, rerollOffset } = resolveCohort(targetDate, settings, rerolls, words);
-    printStatusBlock('Preview', targetDate, cohort, echoes, settings, rerollOffset, customWords.length);
+    const usageLedger = loadUsageLedger();
+    const { cohort, echoes, horizons, rerollOffset } = resolveCohort(targetDate, settings, rerolls, words, null, usageLedger, `${targetDate}:0`);
+    printStatusBlock('Preview', targetDate, cohort, echoes, settings, rerollOffset, customWords.length, null, horizons);
     return;
   }
 
@@ -856,10 +1236,12 @@ function runCli(cli) {
       if (k < cutoff) delete rerolls[k];
     }
     writeJsonAtomic(REROLLS_PATH, rerolls);
-    clearTodayLedgerEntries(today);
-    syncRuleFiles(today, settings, rerolls, words, { force: true });
-    const { cohort, echoes, rerollOffset } = resolveCohort(today, settings, rerolls, words);
-    printStatusBlock('Rerolled', today, cohort, echoes, settings, rerollOffset, customWords.length);
+    clearTodayLedgerEntries(today, { resetUsage: true });
+    const usageLedger = loadUsageLedger();
+    const dayUsage = getDayUsage(usageLedger, today);
+    syncRuleFiles(today, settings, rerolls, words, { force: true, usageLedger, dayUsage });
+    const { cohort, echoes, horizons, rerollOffset } = resolveCohort(today, settings, rerolls, words, null, usageLedger, `${today}:0`);
+    printStatusBlock('Rerolled', today, cohort, echoes, settings, rerollOffset, customWords.length, dayUsage, horizons);
     return;
   }
 
@@ -883,7 +1265,7 @@ function runCli(cli) {
       overrides.sourceMode = 'blend';
       writeJsonAtomic(USER_SETTINGS_PATH, overrides);
     }
-    clearTodayLedgerEntries(today);
+    clearTodayLedgerEntries(today, { resetUsage: true });
     const updatedSettings = loadSettings(nowMs);
     const nextPool = mergeWordPool(builtInWords, [], updatedSettings.sourceMode);
     syncRuleFiles(today, updatedSettings, rerolls, nextPool, { force: true });
@@ -1131,19 +1513,479 @@ function pruneLedger(ledger, nowMs) {
   return dirty;
 }
 
-function buildTurnSpotlight(cohort, echoes, turnCount) {
-  if (!Array.isArray(cohort) || cohort.length === 0) return { primary: [], recall: null };
-  const hasRecall = Array.isArray(echoes) && echoes.length > 0 && turnCount % 2 === 1;
-  const primaryCount = hasRecall ? Math.min(2, cohort.length) : Math.min(3, cohort.length);
-  const start = ((turnCount * 2) % cohort.length + cohort.length) % cohort.length;
-  const primary = [];
-  for (let i = 0; i < primaryCount; i++) {
-    primary.push(cohort[(start + i) % cohort.length]);
+function readTailUtf8(filePath, maxBytes = 512 * 1024) {
+  let fd;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return { text: '', truncatedStart: false, size: 0, mtimeMs: st.mtimeMs };
+    const readLen = Math.min(st.size, maxBytes);
+    const offset = st.size - readLen;
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+    return {
+      text: buf.slice(0, bytesRead).toString('utf8'),
+      truncatedStart: offset > 0,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+    };
+  } catch {
+    return { text: '', truncatedStart: false, size: 0, mtimeMs: 0 };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
   }
-  const recall = hasRecall
-    ? echoes[Math.floor(turnCount / 2) % echoes.length]
-    : null;
-  return { primary, recall };
+}
+
+function readHeadUtf8(filePath, maxBytes = 64 * 1024) {
+  let fd;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return '';
+    const readLen = Math.min(st.size, maxBytes);
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+    return buf.slice(0, bytesRead).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function parseJsonlLines(text, skipFirstPartial) {
+  const lines = String(text || '').split(/\r?\n/);
+  const start = skipFirstPartial ? 1 : 0;
+  const out = [];
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      out.push(JSON.parse(line));
+    } catch { /* ignore partial/corrupt line */ }
+  }
+  return out;
+}
+
+function loadGeminiFullContentMap(transcriptPath) {
+  const map = new Map();
+  try {
+    const fullPath = path.join(path.dirname(transcriptPath), 'transcript_full.jsonl');
+    if (!fs.existsSync(fullPath)) return map;
+    const raw = fs.readFileSync(fullPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.includes('PLANNER_RESPONSE')) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e?.type === 'PLANNER_RESPONSE' && e.step_index !== undefined && typeof e.content === 'string') {
+          map.set(e.step_index, e.content);
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return map;
+}
+
+function readGeminiFullContent(transcriptPath, stepIndex) {
+  try {
+    const fullPath = path.join(path.dirname(transcriptPath), 'transcript_full.jsonl');
+    if (!fs.existsSync(fullPath)) return '';
+    const tail = readTailUtf8(fullPath, 768 * 1024);
+    const entries = parseJsonlLines(tail.text, tail.truncatedStart);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]?.step_index === stepIndex && typeof entries[i]?.content === 'string') {
+        return entries[i].content;
+      }
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function extractClaudeTextBlocks(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n');
+}
+
+function isClaudeRootUserEntry(e) {
+  if (!e || e.type !== 'user' || e.isSidechain === true || e.message?.role !== 'user') return false;
+  const c = e.message.content;
+  if (typeof c === 'string') return Boolean(c.trim());
+  if (Array.isArray(c)) {
+    return c.some((b) => b && (b.type === 'text' || b.type === 'image') && b.type !== 'tool_result');
+  }
+  return false;
+}
+
+function collectGeminiSegments(entries, sessionId, transcriptPath, options = {}) {
+  const { scanAll = false, minTimestampMs = 0, fileMtimeMs = 0, truncatedStart = false, fullContentMap = null } = options;
+  let lastUserIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]?.type === 'USER_INPUT' && entries[i]?.source === 'USER_EXPLICIT') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  let hasRootUser = lastUserIdx >= 0;
+  if (!hasRootUser && truncatedStart && transcriptPath) {
+    const headEntries = parseJsonlLines(readHeadUtf8(transcriptPath, 64 * 1024), false);
+    hasRootUser = headEntries.some((e) => e?.type === 'USER_INPUT' && e?.source === 'USER_EXPLICIT');
+  }
+  if (!hasRootUser) return [];
+
+  const startIdx = scanAll ? 0 : (lastUserIdx >= 0 ? lastUserIdx + 1 : 0);
+  const segments = [];
+  for (let i = startIdx; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || e.type !== 'PLANNER_RESPONSE') continue;
+    if (minTimestampMs > 0) {
+      const ts = e.created_at ? Date.parse(e.created_at) : fileMtimeMs;
+      if (!Number.isFinite(ts) || ts < minTimestampMs) continue;
+    }
+    let content = typeof e.content === 'string' ? e.content : '';
+    if (Array.isArray(e.truncated_fields) && e.truncated_fields.includes('content')) {
+      const fullContent = fullContentMap
+        ? (fullContentMap.get(e.step_index) || '')
+        : readGeminiFullContent(transcriptPath, e.step_index);
+      if (fullContent) content = fullContent;
+    }
+    if (!content.trim()) continue;
+    const stepTag = e.step_index !== undefined ? e.step_index : i;
+    segments.push({
+      fingerprint: `gemini:${sessionId}:step:${stepTag}`,
+      text: content,
+    });
+  }
+  return segments;
+}
+
+function collectClaudeSegments(entries, sessionId, options = {}) {
+  const { scanAll = false, minTimestampMs = 0, fileMtimeMs = 0 } = options;
+  let lastUserIdx = -1;
+  if (!scanAll) {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (isClaudeRootUserEntry(entries[i])) {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return [];
+  }
+
+  const startIdx = scanAll ? 0 : lastUserIdx + 1;
+  const segments = [];
+  for (let i = startIdx; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || e.isSidechain === true || e.message?.role !== 'assistant') continue;
+    if (minTimestampMs > 0) {
+      const ts = e.timestamp ? Date.parse(e.timestamp) : fileMtimeMs;
+      if (!Number.isFinite(ts) || ts < minTimestampMs) continue;
+    }
+    const txt = extractClaudeTextBlocks(e.message.content);
+    if (!txt.trim()) continue;
+    const tag = e.uuid || `idx:${i}:${fnv1a(txt).toString(36)}`;
+    segments.push({
+      fingerprint: `claude:${sessionId}:${tag}`,
+      text: txt,
+    });
+  }
+  return segments;
+}
+
+function collectCodexSegments(entries, sessionId, options = {}) {
+  const { scanAll = false, minTimestampMs = 0, fileMtimeMs = 0 } = options;
+  let startIdx = 0;
+  if (!scanAll) {
+    let lastUserIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e?.type === 'event_msg' && e?.payload?.type === 'user_message') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return [];
+    startIdx = lastUserIdx;
+  }
+
+  const segments = [];
+  let currentTurnSkip = false;
+  let currentTurnText = '';
+  let currentTurnTs = fileMtimeMs;
+  let turnCounter = 0;
+
+  const flushTurn = () => {
+    if (!currentTurnSkip && currentTurnText.trim()) {
+      if (minTimestampMs <= 0 || (Number.isFinite(currentTurnTs) && currentTurnTs >= minTimestampMs)) {
+        segments.push({
+          fingerprint: `codex:${sessionId}:t:${turnCounter}:${fnv1a(currentTurnText).toString(36)}`,
+          text: currentTurnText,
+        });
+      }
+    }
+    currentTurnSkip = false;
+    currentTurnText = '';
+    currentTurnTs = fileMtimeMs;
+    turnCounter++;
+  };
+
+  for (let i = startIdx; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e) continue;
+    if (e.type === 'event_msg' && e.payload?.type === 'user_message') {
+      flushTurn();
+      if (e.timestamp) currentTurnTs = Date.parse(e.timestamp);
+      continue;
+    }
+    if (e.type === 'event_msg' && e.payload?.type === 'task_started') {
+      const attr = e.payload.turn_attribution || {};
+      if (attr.turn_trigger === 'guardian_review' || attr.parent_turn_id) {
+        currentTurnSkip = true;
+      }
+    }
+    if (e.type === 'response_item' && e.payload?.type === 'message' && e.payload?.role === 'assistant') {
+      const content = e.payload.content;
+      if (Array.isArray(content)) {
+        const txt = content
+          .filter((b) => b && (b.type === 'output_text' || b.type === 'text') && typeof b.text === 'string')
+          .map((b) => b.text)
+          .join('\n');
+        if (txt.trim()) currentTurnText = txt;
+      }
+      if (e.timestamp) currentTurnTs = Date.parse(e.timestamp);
+    }
+    if (e.type === 'event_msg' && e.payload?.type === 'task_complete' && typeof e.payload?.last_agent_message === 'string') {
+      if (e.payload.last_agent_message.trim()) {
+        currentTurnText = e.payload.last_agent_message;
+      }
+      if (e.timestamp) currentTurnTs = Date.parse(e.timestamp);
+    }
+  }
+  flushTurn();
+
+  return segments;
+}
+
+function extractStopProseSegments(provider, input) {
+  if (provider === 'gemini') {
+    if (['USER_CANCELED', 'ERROR'].includes(String(input.terminationReason || ''))) return [];
+    const sessionId = String(input.conversationId || '').trim() || 'anon';
+    const transcriptPath = String(input.transcriptPath || '');
+    if (transcriptPath && fs.existsSync(transcriptPath)) {
+      const tail = readTailUtf8(transcriptPath, 512 * 1024);
+      const entries = parseJsonlLines(tail.text, tail.truncatedStart);
+      return collectGeminiSegments(entries, sessionId, transcriptPath, {
+        scanAll: false,
+        truncatedStart: tail.truncatedStart,
+      });
+    }
+    const txt = String(input.lastAssistantMessage || input.last_assistant_message || '').trim();
+    return txt ? [{ fingerprint: `gemini:${sessionId}:h:${fnv1a(txt).toString(36)}`, text: txt }] : [];
+  }
+
+  if (provider === 'claude') {
+    const sessionId = String(input.session_id || input.sessionId || '').trim() || 'anon';
+    const transcriptPath = String(input.transcript_path || input.transcriptPath || '');
+    if (transcriptPath && fs.existsSync(transcriptPath)) {
+      const tail = readTailUtf8(transcriptPath, 512 * 1024);
+      const entries = parseJsonlLines(tail.text, tail.truncatedStart);
+      const segs = collectClaudeSegments(entries, sessionId, { scanAll: false });
+      if (segs.length > 0) return segs;
+    }
+    const txt = String(input.last_assistant_message || input.lastAssistantMessage || '').trim();
+    return txt ? [{ fingerprint: `claude:${sessionId}:h:${fnv1a(txt).toString(36)}`, text: txt }] : [];
+  }
+
+  if (provider === 'codex') {
+    const sessionId = String(input.session_id || input.thread_id || input.sessionId || '').trim() || 'anon';
+    const transcriptPath = String(input.transcript_path || input.transcriptPath || '');
+    const fallbackTxt = String(input.last_assistant_message || input.lastAssistantMessage || '').trim();
+    if (transcriptPath && fs.existsSync(transcriptPath)) {
+      const tail = readTailUtf8(transcriptPath, 512 * 1024);
+      const entries = parseJsonlLines(tail.text, tail.truncatedStart);
+      const segs = collectCodexSegments(entries, sessionId, { scanAll: false });
+      if (segs.length > 0) {
+        if (fallbackTxt) {
+          return [{ fingerprint: `codex:${sessionId}:h:${fnv1a(fallbackTxt).toString(36)}`, text: fallbackTxt }];
+        }
+        return segs;
+      }
+      const hasGuardian = entries.some((e) => {
+        const attr = e?.payload?.turn_attribution;
+        return e?.type === 'event_msg' && e?.payload?.type === 'task_started' && (attr?.turn_trigger === 'guardian_review' || attr?.parent_turn_id);
+      });
+      if (hasGuardian) return [];
+    }
+    return fallbackTxt ? [{ fingerprint: `codex:${sessionId}:h:${fnv1a(fallbackTxt).toString(36)}`, text: fallbackTxt }] : [];
+  }
+
+  return [];
+}
+
+function recordSegmentsIntoDayUsage(dayUsage, segments, countingWords) {
+  if (!Array.isArray(segments) || segments.length === 0) return false;
+  const seenFp = new Set(dayUsage.processedTurns);
+  let changed = false;
+  let addedTurnSeq = false;
+
+  for (const seg of segments) {
+    if (!seg || !seg.fingerprint || seenFp.has(seg.fingerprint)) continue;
+    seenFp.add(seg.fingerprint);
+    dayUsage.processedTurns.push(seg.fingerprint);
+    if (dayUsage.processedTurns.length > MAX_PROCESSED_TURNS_PER_DAY) {
+      dayUsage.processedTurns = dayUsage.processedTurns.slice(-MAX_PROCESSED_TURNS_PER_DAY);
+    }
+    changed = true;
+    if (!addedTurnSeq && String(seg.text || '').trim()) {
+      dayUsage.turnSeq += 1;
+      addedTurnSeq = true;
+    }
+    const hits = countActiveWordHits(seg.text, countingWords);
+    for (const [word, count] of Object.entries(hits)) {
+      dayUsage.counts[word] = Number(dayUsage.counts[word] || 0) + count;
+      dayUsage.lastUsedSeq[word] = dayUsage.turnSeq;
+    }
+  }
+  return changed;
+}
+
+function recordStopUsage(provider, input, studyDate, countingWords) {
+  const usageLedger = loadUsageLedger();
+  const dayUsage = getDayUsage(usageLedger, studyDate);
+  const segments = extractStopProseSegments(provider, input);
+  const changed = recordSegmentsIntoDayUsage(dayUsage, segments, countingWords);
+  if (changed) {
+    usageLedger[studyDate] = dayUsage;
+    pruneUsageLedger(usageLedger, studyDate);
+    writeJsonAtomic(USAGE_LEDGER_PATH, usageLedger);
+  }
+  return { changed, usageLedger, dayUsage };
+}
+
+function listJsonlFilesUnder(dirPath, maxDepth, minMtimeMs) {
+  const out = [];
+  if (!dirPath || !fs.existsSync(dirPath)) return out;
+  const walk = (cur, depth) => {
+    let entries;
+    try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < maxDepth) walk(full, depth + 1);
+      } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+        try {
+          const st = fs.statSync(full);
+          if (st.mtimeMs >= minMtimeMs) out.push({ path: full, mtimeMs: st.mtimeMs });
+        } catch { /* ignore */ }
+      }
+    }
+  };
+  walk(dirPath, 0);
+  return out;
+}
+
+function backfillTodayUsage(today, settings, rerolls, words) {
+  const [ry, rm, rd] = today.split('-').map(Number);
+  const rolloverStartMs = new Date(ry, rm - 1, rd, settings.rolloverHourLocal, 0, 0, 0).getTime();
+
+  const usageLedger = loadUsageLedger();
+  const dayUsage = { turnSeq: 0, counts: {}, lastUsedSeq: {}, processedTurns: [] };
+  usageLedger[today] = dayUsage;
+
+  const { cohort, allEchoPoolWords } = resolveCohort(today, settings, rerolls, words, null, usageLedger, `${today}:0`);
+  const countingWords = [...cohort, ...(allEchoPoolWords || [])];
+
+  // 1. Antigravity transcripts
+  const geminiBrainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+  if (fs.existsSync(geminiBrainDir)) {
+    let dirs = [];
+    try { dirs = fs.readdirSync(geminiBrainDir, { withFileTypes: true }); } catch { dirs = []; }
+    for (const ent of dirs) {
+      if (!ent.isDirectory()) continue;
+      const tp = path.join(geminiBrainDir, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!fs.existsSync(tp)) continue;
+      let st;
+      try { st = fs.statSync(tp); } catch { continue; }
+      if (st.mtimeMs < rolloverStartMs) continue;
+      try {
+        const raw = fs.readFileSync(tp, 'utf8');
+        const entries = parseJsonlLines(raw, false);
+        const fullMap = entries.some((e) => Array.isArray(e?.truncated_fields) && e.truncated_fields.includes('content'))
+          ? loadGeminiFullContentMap(tp)
+          : null;
+        const segs = collectGeminiSegments(entries, ent.name, tp, {
+          scanAll: true,
+          minTimestampMs: rolloverStartMs,
+          fileMtimeMs: st.mtimeMs,
+          fullContentMap: fullMap,
+        });
+        for (const seg of segs) {
+          recordSegmentsIntoDayUsage(dayUsage, [seg], countingWords);
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  // 2. Claude Code transcripts
+  const claudeProjectsDir = path.join(os.homedir(), '.claude', 'projects');
+  for (const fileInfo of listJsonlFilesUnder(claudeProjectsDir, 2, rolloverStartMs)) {
+    if (fileInfo.path.includes(`${path.sep}subagents${path.sep}`)) continue;
+    try {
+      const entries = parseJsonlLines(fs.readFileSync(fileInfo.path, 'utf8'), false);
+      const sid = path.basename(fileInfo.path, '.jsonl');
+      const segs = collectClaudeSegments(entries, sid, {
+        scanAll: true,
+        minTimestampMs: rolloverStartMs,
+        fileMtimeMs: fileInfo.mtimeMs,
+      });
+      for (const seg of segs) {
+        recordSegmentsIntoDayUsage(dayUsage, [seg], countingWords);
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 3. Codex transcripts
+  const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
+  for (const fileInfo of listJsonlFilesUnder(codexSessionsDir, 4, rolloverStartMs)) {
+    try {
+      const entries = parseJsonlLines(fs.readFileSync(fileInfo.path, 'utf8'), false);
+      const sid = path.basename(fileInfo.path, '.jsonl');
+      const segs = collectCodexSegments(entries, sid, {
+        scanAll: true,
+        minTimestampMs: rolloverStartMs,
+        fileMtimeMs: fileInfo.mtimeMs,
+      });
+      for (const seg of segs) {
+        recordSegmentsIntoDayUsage(dayUsage, [seg], countingWords);
+      }
+    } catch { /* ignore */ }
+  }
+
+  usageLedger[today] = dayUsage;
+  pruneUsageLedger(usageLedger, today);
+  writeJsonAtomic(USAGE_LEDGER_PATH, usageLedger);
+  return { usageLedger, dayUsage };
+}
+
+function buildTurnSpotlight(cohort, echoes, dayUsage, jitterSeed) {
+  if (!Array.isArray(cohort) || cohort.length === 0) return { primary: [], recall: null, cooldown: [] };
+  const ranked = rankCohortAndEchoes(cohort, echoes, dayUsage, jitterSeed);
+  const rng = mulberry32(fnv1a(`${jitterSeed}:recall`));
+  const hasRecall = ranked.freshEchoes.length > 0 && rng() < 0.45;
+  const primaryCount = hasRecall ? Math.min(2, ranked.spotlight.length) : Math.min(3, ranked.spotlight.length);
+  return {
+    primary: ranked.spotlight.slice(0, primaryCount),
+    recall: hasRecall ? ranked.freshEchoes[0] : null,
+    cooldown: ranked.cooldownCohort.map((w) => w.word),
+  };
 }
 
 function runHook(cli) {
@@ -1164,17 +2006,42 @@ function runHook(cli) {
   const studyDate = getStudyDate(nowMs, settings.rolloverHourLocal);
   const rerolls = readJsonSafe(REROLLS_PATH, {});
 
-  // Silently sync rules/AGENTS.md across daily rollover or settings changes
-  const { cohort, echoes } = ensureSynced(studyDate, settings, rerolls, words);
+  if (provider === 'gemini') {
+    if (event === 'PreInvocation') {
+      syncRuleFiles(studyDate, settings, rerolls, words, {
+        force: true,
+        geminiOnly: true,
+        jitterSeed: `${studyDate}:${nowMs}:${Math.random()}`,
+      });
+      emitEmpty('gemini');
+      return;
+    }
 
-  if (!settings.enabled || cohort.length === 0) {
-    emitEmpty(provider);
+    if (event === 'Stop') {
+      const { cohort, allEchoPoolWords } = ensureSynced(studyDate, settings, rerolls, words);
+      if (settings.enabled && cohort.length > 0) {
+        const countingWords = [...cohort, ...(allEchoPoolWords || [])];
+        const { changed, usageLedger, dayUsage } = recordStopUsage('gemini', input, studyDate, countingWords);
+        if (changed) {
+          syncRuleFiles(studyDate, settings, rerolls, words, {
+            usageLedger,
+            dayUsage,
+            jitterSeed: `${studyDate}:${nowMs}:${dayUsage.turnSeq}`,
+          });
+        }
+      }
+      emitEmpty('gemini');
+      return;
+    }
+
+    ensureSynced(studyDate, settings, rerolls, words);
+    emitEmpty('gemini');
     return;
   }
 
-  // Antigravity reads rules/AGENTS.md directly; return {} without injecting steps
-  if (provider === 'gemini') {
-    emitEmpty('gemini');
+  const { cohort } = ensureSynced(studyDate, settings, rerolls, words);
+
+  if (!settings.enabled || cohort.length === 0) {
     return;
   }
 
@@ -1192,6 +2059,22 @@ function runHook(cli) {
   let ledgerDirty = pruneLedger(ledger, nowMs);
 
   if (provider === 'codex') {
+    if (event === 'Stop') {
+      const usageLedger = loadUsageLedger();
+      const { cohort: cNow, allEchoPoolWords } = resolveCohort(studyDate, settings, rerolls, words, null, usageLedger);
+      const countingWords = [...cNow, ...(allEchoPoolWords || [])];
+      const { changed, usageLedger: nextLedger, dayUsage } = recordStopUsage('codex', input, studyDate, countingWords);
+      if (changed) {
+        syncRuleFiles(studyDate, settings, rerolls, words, {
+          usageLedger: nextLedger,
+          dayUsage,
+          jitterSeed: `${studyDate}:${nowMs}:${dayUsage.turnSeq}`,
+        });
+      }
+      if (ledgerDirty) writeJsonAtomic(LEDGER_PATH, ledger);
+      return;
+    }
+
     if (ledgerKey) {
       const prev = ledger[ledgerKey];
       const prevTurns = prev && prev.studyDate === studyDate ? Number(prev.turnCount || 0) : 0;
@@ -1220,6 +2103,22 @@ function runHook(cli) {
       return;
     }
 
+    if (event === 'Stop') {
+      const usageLedger = loadUsageLedger();
+      const { cohort: cNow, allEchoPoolWords } = resolveCohort(studyDate, settings, rerolls, words, null, usageLedger);
+      const countingWords = [...cNow, ...(allEchoPoolWords || [])];
+      const { changed, usageLedger: nextLedger, dayUsage } = recordStopUsage('claude', input, studyDate, countingWords);
+      if (changed) {
+        syncRuleFiles(studyDate, settings, rerolls, words, {
+          usageLedger: nextLedger,
+          dayUsage,
+          jitterSeed: `${studyDate}:${nowMs}:${dayUsage.turnSeq}`,
+        });
+      }
+      if (ledgerDirty) writeJsonAtomic(LEDGER_PATH, ledger);
+      return;
+    }
+
     if (event === 'UserPromptSubmit') {
       const promptText = String(input.prompt || '').trim();
       if (promptText.startsWith('/')) {
@@ -1229,7 +2128,11 @@ function runHook(cli) {
 
       const prev = ledgerKey ? ledger[ledgerKey] : null;
       const turnCount = prev && prev.studyDate === studyDate ? Number(prev.turnCount || 0) : 0;
-      const { primary, recall } = buildTurnSpotlight(cohort, echoes, turnCount);
+      const usageLedger = loadUsageLedger();
+      const dayUsage = getDayUsage(usageLedger, studyDate);
+      const jitterSeed = `${studyDate}:${nowMs}:${Math.random()}`;
+      const { cohort: activeCohort, echoes: activeEchoes } = resolveCohort(studyDate, settings, rerolls, words, null, usageLedger, jitterSeed);
+      const { primary, recall, cooldown } = buildTurnSpotlight(activeCohort, activeEchoes, dayUsage, jitterSeed);
 
       if (ledgerKey) {
         ledger[ledgerKey] = {
@@ -1243,9 +2146,12 @@ function runHook(cli) {
 
       const primaryStr = primary.map((w) => `${w.word} (${getSwapText(w)})`).join(', ');
       const recallStr = recall
-        ? ` | optional ${recall.echoDaysAgo || 1}d recall: ${recall.word} (${getSwapText(recall)})`
+        ? ` | optional W${recall.echoWave || 1}·${recall.echoDaysAgo || 1}d recall: ${recall.word} (${getSwapText(recall)})`
         : '';
-      const cue = `[VanVocab turn cue — if replying in >=2 prose sentences, swap 2–3 naturally (never code/ASG); today focus: ${primaryStr}${recallStr}]`;
+      const cooldownStr = cooldown.length > 0
+        ? ` | soft cooldown (skip if others fit): ${cooldown.join(', ')}`
+        : '';
+      const cue = `[VanVocab turn cue — if replying in >=2 prose sentences, swap 2–3 naturally (never code/ASG); today focus (least-used): ${primaryStr}${recallStr}${cooldownStr}]`;
 
       process.stdout.write(JSON.stringify({
         hookSpecificOutput: {
